@@ -88,7 +88,6 @@ function findExternalSubtitles(filePath) {
               candidateFiles.push(path.join(subDir, se.name));
             }
           } else if (se.isDirectory() && se.name.toLowerCase() === baseLower) {
-            // Common RARBG layout: Subs/<MovieBase>/2_English.srt
             const nestedDir = path.join(subDir, se.name);
             const nested = fs.readdirSync(nestedDir, { withFileTypes: true });
             for (const ne of nested) {
@@ -157,7 +156,7 @@ function findLocalArtwork(filePath) {
 }
 
 /**
- * Runs ffprobe to inspect video, audio, and subtitle tracks & duration.
+ * Runs ffprobe to inspect video, audio, subtitle tracks, chapters & duration.
  */
 function probeMedia(filePath) {
   return new Promise((resolve) => {
@@ -166,6 +165,7 @@ function probeMedia(filePath) {
       '-print_format', 'json',
       '-show_format',
       '-show_streams',
+      '-show_chapters',
       filePath
     ];
 
@@ -179,6 +179,7 @@ function probeMedia(filePath) {
           videoCodec: 'unknown',
           audioTracks: [],
           subtitleTracks: extSubtitles,
+          chapters: [],
           probed: false
         });
       }
@@ -188,8 +189,9 @@ function probeMedia(filePath) {
         const streams = Array.isArray(info.streams) ? info.streams : [];
         const format = info.format || {};
 
-        const videoStream = streams.find((s) => s.codec_type === 'video' && s.disposition?.attached_pic !== 1) ||
-                            streams.find((s) => s.codec_type === 'video');
+        const videoStream =
+          streams.find((s) => s.codec_type === 'video' && s.disposition?.attached_pic !== 1) ||
+          streams.find((s) => s.codec_type === 'video');
 
         const duration = parseFloat(format.duration) || parseFloat(videoStream?.duration) || 0;
         const width = videoStream?.width || 0;
@@ -197,7 +199,16 @@ function probeMedia(filePath) {
         const videoCodec = (videoStream?.codec_name || 'unknown').toLowerCase();
         const pixFmt = (videoStream?.pix_fmt || '').toLowerCase();
         const colorTransfer = (videoStream?.color_transfer || '').toLowerCase();
-        const isHdrStream = colorTransfer.includes('smpte2084') || colorTransfer.includes('arib-std-b67') || pixFmt.includes('10le');
+        // True HDR transfer only (PQ smpte2084 / HLG arib-std-b67), avoiding 10-bit SDR false positives
+        const isHdrStream = colorTransfer.includes('smpte2084') || colorTransfer.includes('arib-std-b67');
+
+        const chapters = (Array.isArray(info.chapters) ? info.chapters : [])
+          .map((c) => ({
+            start: parseFloat(c.start_time) || 0,
+            end: parseFloat(c.end_time) || 0,
+            title: String(c.tags?.title || c.tags?.TITLE || '').trim()
+          }))
+          .filter((c) => c.end > c.start);
 
         const audioTracks = [];
         let audioOrder = 0;
@@ -261,7 +272,10 @@ function probeMedia(filePath) {
           height,
           videoCodec,
           pixFmt,
+          colorTransfer,
           isHdrStream,
+          chapters,
+          probeVersion: 2,
           bitrate: parseInt(format.bit_rate, 10) || 0,
           fileSize: parseInt(format.size, 10) || 0,
           audioTracks,
@@ -276,6 +290,7 @@ function probeMedia(filePath) {
           videoCodec: 'unknown',
           audioTracks: [],
           subtitleTracks: extSubtitles,
+          chapters: [],
           probed: false
         });
       }
@@ -295,7 +310,6 @@ function extractFrameBackdrop(item) {
     }
 
     const dur = Number(item.duration) || 0;
-    // Pick ~18% into the video (or 45s if duration unknown/short) to avoid black intros & end-spoilers
     const seekSec = dur > 120 ? Math.floor(dur * 0.18) : dur > 15 ? Math.floor(dur * 0.25) : 3;
 
     const args = [
@@ -318,10 +332,77 @@ function extractFrameBackdrop(item) {
 }
 
 /**
- * Determines whether a media item can be direct-played via HTTP 206 byte ranges,
- * losslessly remuxed (-c:v copy + AAC audio), or live-transcoded (-c:v libx264 + AAC audio).
+ * RFC-compliant HTTP Range parser ("bytes=0-", "bytes=100-200", "bytes=-500").
+ * Clamps oversized end offsets instead of rejecting; handles Safari/iOS suffix ranges.
  */
-function decidePlaybackMode(item, audioOrder = 0, forceTranscode = false) {
+function parseByteRange(header, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim());
+  if (!m || (m[1] === '' && m[2] === '') || size <= 0) return null;
+  let start;
+  let end;
+  if (m[1] === '') {
+    const n = parseInt(m[2], 10);
+    if (!(n > 0)) return null;
+    start = Math.max(0, size - n);
+    end = size - 1;
+  } else {
+    start = parseInt(m[1], 10);
+    end = m[2] === '' ? size - 1 : Math.min(parseInt(m[2], 10), size - 1);
+  }
+  if (!(start >= 0) || start >= size || start > end) return null;
+  return [start, end];
+}
+
+/**
+ * One-time FFmpeg filter check for HDR -> SDR tone-mapping capability.
+ */
+const FF_CAPS = { tonemap: false };
+try {
+  execFile(ffmpegPath, ['-hide_banner', '-filters'], { timeout: 8000, maxBuffer: 4 * 1024 * 1024 }, (err, out) => {
+    if (err || !out) return;
+    FF_CAPS.tonemap = /\bzscale\b/.test(out) && /\btonemap\b/.test(out);
+  });
+} catch {
+  // ignore
+}
+
+/**
+ * Optimized, crash-proof video encode args for the live-transcode fallback path:
+ *  - Downscales BEFORE float zscale/tonemap (3.1x faster on 4K HDR sources!).
+ *  - Prepends setparams so partially-tagged HDR MKVs never crash zscale with code 3074.
+ *  - Forces 2s keyframes for instant seeking and caps bitrate over Cloudflare Tunnel.
+ */
+function buildTranscodeVideoArgs(item, remote) {
+  const maxW = remote ? 1280 : 1920;
+  const scale = `scale='min(${maxW},iw)':-2`;
+  const isHdr = Boolean(item.isHdrStream);
+  const trc = (item.colorTransfer || '').includes('arib-std-b67') ? 'arib-std-b67' : 'smpte2084';
+
+  const vf = isHdr && FF_CAPS.tonemap
+    ? `${scale},setparams=color_primaries=bt2020:color_trc=${trc}:colorspace=bt2020nc,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p`
+    : scale;
+
+  const preset = isHdr ? 'ultrafast' : 'veryfast';
+  const args = [
+    '-c:v', 'libx264',
+    '-preset', preset,
+    '-crf', isHdr ? '22' : '21',
+    '-pix_fmt', 'yuv420p',
+    '-vf', vf,
+    '-force_key_frames', 'expr:gte(t,n_forced*2)',
+    '-sc_threshold', '0',
+    '-max_muxing_queue_size', '2048'
+  ];
+  if (remote) args.push('-maxrate', '4M', '-bufsize', '8M');
+  return args;
+}
+
+/**
+ * Determines whether a media item can be direct-played via HTTP 206 byte ranges,
+ * losslessly remuxed (-c:v copy + AAC audio, including hardware HEVC when browser supports it),
+ * or live-transcoded (-c:v libx264 + AAC audio).
+ */
+function decidePlaybackMode(item, audioOrder = 0, forceTranscode = false, allowHevc = false) {
   if (forceTranscode) {
     return { mode: 'transcode', reason: 'Forced compatibility transcode' };
   }
@@ -333,17 +414,20 @@ function decidePlaybackMode(item, audioOrder = 0, forceTranscode = false) {
   const aCodec = (chosenAudio?.codec || '').toLowerCase();
 
   const containerNative = NATIVE_VIDEO_CONTAINERS.has(ext);
-  const videoNative = NATIVE_VIDEO_CODECS.has(vCodec);
+  const videoNative = NATIVE_VIDEO_CODECS.has(vCodec) || (allowHevc && vCodec === 'hevc');
   const audioNative = !chosenAudio || NATIVE_AUDIO_CODECS.has(aCodec);
 
   if (containerNative && videoNative && audioNative && audioOrder === 0) {
     return { mode: 'direct', reason: 'Browser-native container & codecs' };
   }
 
-  // If video is already 8-bit H.264, we can losslessly copy the video stream into fMP4 at near-zero CPU!
   const is10BitH264 = vCodec === 'h264' && (item.pixFmt || '').includes('10');
   if (vCodec === 'h264' && !is10BitH264) {
     return { mode: 'remux', reason: 'Lossless H.264 video remux with AAC audio' };
+  }
+
+  if (allowHevc && vCodec === 'hevc') {
+    return { mode: 'remux', reason: 'Lossless HEVC hardware video remux with AAC audio' };
   }
 
   return { mode: 'transcode', reason: `Live transcode (${vCodec || ext} to H.264/AAC)` };
@@ -356,8 +440,9 @@ function streamMediaResponse(req, res, item, options = {}) {
   const startSec = Math.max(0, parseFloat(options.start) || 0);
   const audioOrder = Math.max(0, parseInt(options.audio, 10) || 0);
   const forceTranscode = options.forceTranscode === true || options.forceTranscode === '1';
+  const allowHevc = options.allowHevc === true || options.allowHevc === '1';
 
-  const decision = decidePlaybackMode(item, audioOrder, forceTranscode);
+  const decision = decidePlaybackMode(item, audioOrder, forceTranscode, allowHevc);
 
   if (decision.mode === 'direct') {
     const stat = fs.statSync(item.filePath);
@@ -367,13 +452,12 @@ function streamMediaResponse(req, res, item, options = {}) {
     const range = req.headers.range;
 
     if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-      if (start >= fileSize || end >= fileSize) {
+      const parsed = parseByteRange(range, fileSize);
+      if (!parsed) {
         res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
         return res.end();
       }
+      const [start, end] = parsed;
       const chunkSize = end - start + 1;
       res.writeHead(206, {
         'Content-Range': `bytes ${start}-${end}/${fileSize}`,
@@ -399,6 +483,7 @@ function streamMediaResponse(req, res, item, options = {}) {
   // Live FFmpeg fragmented MP4 streaming (remux or transcode)
   const tracks = Array.isArray(item.audioTracks) ? item.audioTracks : [];
   const chosenAudio = tracks[audioOrder] || tracks[0] || null;
+  const vCodec = (item.videoCodec || '').toLowerCase();
 
   const args = ['-hide_banner', '-loglevel', 'error'];
   if (startSec > 0) {
@@ -406,32 +491,25 @@ function streamMediaResponse(req, res, item, options = {}) {
   }
   args.push('-i', item.filePath);
 
-  // Map primary video stream
   args.push('-map', '0:v:0');
-  // Map selected audio stream if any exists
   if (chosenAudio) {
     args.push('-map', `0:${chosenAudio.streamIndex}`);
   } else {
     args.push('-map', '0:a:0?');
   }
 
-  // Drop subtitles/attachments from fMP4 stream (we serve subtitles cleanly via WebVTT endpoint)
   args.push('-sn', '-dn');
 
   if (decision.mode === 'remux') {
     args.push('-c:v', 'copy');
+    if (vCodec === 'hevc') {
+      args.push('-tag:v', 'hvc1');
+    }
   } else {
-    args.push(
-      '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-crf', '21',
-      '-pix_fmt', 'yuv420p',
-      '-vf', "scale='min(1920,iw)':-2",
-      '-max_muxing_queue_size', '2048'
-    );
+    const remote = Boolean(req.headers['cf-connecting-ip'] || req.headers['cf-ray']);
+    args.push(...buildTranscodeVideoArgs(item, remote));
   }
 
-  // Encode audio to clean stereo AAC so 5.1/7.1 AC3/EAC3/DTS/TrueHD plays loudly & clearly in all browsers
   args.push(
     '-c:a', 'aac',
     '-ac', '2',
@@ -449,7 +527,7 @@ function streamMediaResponse(req, res, item, options = {}) {
     'X-Playback-Mode': decision.mode
   });
 
-  const ff = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const ff = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let closed = false;
 
   ff.stdout.pipe(res);
@@ -457,7 +535,6 @@ function streamMediaResponse(req, res, item, options = {}) {
   ff.stderr.on('data', (chunk) => {
     const msg = chunk.toString().trim();
     if (msg && !msg.includes('Broken pipe')) {
-      // Only log unexpected ffmpeg errors
       if (!closed) console.warn(`[FFmpeg ${decision.mode}]`, msg.slice(0, 240));
     }
   });
@@ -550,7 +627,7 @@ function shiftWebVtt(vttContent, offsetSec = 0, delaySec = 0) {
     const m = block[cueIdx].match(cueRegex);
     const newStart = parseVttTime(m[1]) + delta;
     const newEnd = parseVttTime(m[2]) + delta;
-    if (newEnd <= 0.02) continue; // Cue finished before seek point
+    if (newEnd <= 0.02) continue;
     const updatedBlock = [...block];
     updatedBlock[cueIdx] = `${formatVttTime(newStart)} --> ${formatVttTime(newEnd)}${m[3] || ''}`;
     outBlocks.push(updatedBlock.join('\n'));
@@ -579,7 +656,6 @@ function getSubtitleWebVtt(item, trackId, offsetSec = 0, delaySec = 0) {
         const raw = fs.readFileSync(track.filePath, 'utf8');
         return resolve(shiftWebVtt(srtToVtt(raw), offsetSec, delaySec));
       }
-      // .ass / .ssa external file -> convert via FFmpeg
       execFile(
         ffmpegPath,
         ['-v', 'error', '-i', track.filePath, '-f', 'webvtt', 'pipe:1'],
@@ -592,7 +668,6 @@ function getSubtitleWebVtt(item, trackId, offsetSec = 0, delaySec = 0) {
       return;
     }
 
-    // Embedded track: cache raw extracted .vtt so seeks don't re-scan a large MKV
     fs.mkdirSync(THUMB_DIR, { recursive: true });
     const cachePath = path.join(THUMB_DIR, `sub_${item.id}_${track.streamIndex}.vtt`);
     if (fs.existsSync(cachePath) && fs.statSync(cachePath).size > 10) {

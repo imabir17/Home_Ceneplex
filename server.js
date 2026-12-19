@@ -238,15 +238,21 @@ app.get('/api/items/:id/play-info', async (req, res) => {
     return res.status(404).json({ error: 'Media file is offline or moved from hard drive' });
   }
 
-  if (!item.probed) {
+  if (!item.probed || item.probeVersion !== 2) {
     const probe = await probeMedia(item.filePath);
-    item = store.patchItem(item.id, probe);
+    const patch = { ...probe };
+    if (probe.isHdrStream) patch.isHdr = true;
+    else if (item.probeVersion !== 2 && item.isHdr && !/\b(hdr|hdr10|dolby\.?vision)\b/i.test(item.rawName || '')) {
+      patch.isHdr = false;
+    }
+    item = store.patchItem(item.id, patch);
     store.saveNow();
   }
 
   const audioOrder = Math.max(0, parseInt(req.query.audio, 10) || 0);
   const forceTranscode = req.query.forceTranscode === '1';
-  const decision = decidePlaybackMode(item, audioOrder, forceTranscode);
+  const allowHevc = req.query.hevc === '1';
+  const decision = decidePlaybackMode(item, audioOrder, forceTranscode, allowHevc);
 
   res.json({
     item,
@@ -259,14 +265,15 @@ app.get('/api/stream/:id', async (req, res) => {
   if (!item || !fs.existsSync(item.filePath)) {
     return res.status(404).send('File not found');
   }
-  if (!item.probed) {
+  if (!item.probed || item.probeVersion !== 2) {
     const probe = await probeMedia(item.filePath);
     item = store.patchItem(item.id, probe);
   }
   streamMediaResponse(req, res, item, {
     start: req.query.start,
     audio: req.query.audio,
-    forceTranscode: req.query.forceTranscode
+    forceTranscode: req.query.forceTranscode,
+    allowHevc: req.query.hevc
   });
 });
 

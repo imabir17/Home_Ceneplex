@@ -2236,6 +2236,24 @@
     return cues;
   }
 
+  const browserSupportsHevc = (() => {
+    try {
+      if (typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported) {
+        if (
+          MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+          MediaSource.isTypeSupported('video/mp4; codecs="hvc1.2.4.L153.B0"') ||
+          MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"')
+        ) {
+          return true;
+        }
+      }
+      const v = document.createElement('video');
+      return Boolean(v.canPlayType && v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"'));
+    } catch {
+      return false;
+    }
+  })();
+
   function findNextEpisode(item) {
     if (item.type !== 'episode' || !item.seriesTitle) return null;
     const key = item.seriesTitle.trim().toLowerCase();
@@ -2256,7 +2274,8 @@
     document.getElementById('nextEpToast').classList.add('hidden');
 
     try {
-      const info = await api(`/api/items/${itemId}/play-info`);
+      const hevcFlag = browserSupportsHevc ? '1' : '0';
+      const info = await api(`/api/items/${itemId}/play-info?hevc=${hevcFlag}`);
       const item = info.item;
       replaceItemInState(item);
 
@@ -2349,7 +2368,8 @@
     } else {
       player.streamOffset = Math.max(0, targetSeconds);
       const ft = player.forceTranscode ? '1' : '0';
-      video.src = `/api/stream/${player.item.id}?start=${player.streamOffset.toFixed(2)}&audio=${player.audioOrder}&forceTranscode=${ft}`;
+      const hevcFlag = browserSupportsHevc && !player.forceTranscode ? '1' : '0';
+      video.src = `/api/stream/${player.item.id}?start=${player.streamOffset.toFixed(2)}&audio=${player.audioOrder}&forceTranscode=${ft}&hevc=${hevcFlag}`;
       video.play().catch(() => {});
     }
   }
@@ -2387,7 +2407,8 @@
     if (!player.item) return;
     const currentPos = getVirtualTime();
     player.audioOrder = audioOrder;
-    const info = await api(`/api/items/${player.item.id}/play-info?audio=${audioOrder}&forceTranscode=${player.forceTranscode ? '1' : '0'}`);
+    const hevcFlag = browserSupportsHevc && !player.forceTranscode ? '1' : '0';
+    const info = await api(`/api/items/${player.item.id}/play-info?audio=${audioOrder}&forceTranscode=${player.forceTranscode ? '1' : '0'}&hevc=${hevcFlag}`);
     player.mode = info.playback.mode;
     updateModeBadge();
     renderAudioPopover();
@@ -2916,7 +2937,8 @@
   window.Lumina = {
     state, player, api, escapeHtml, formatBytes, formatRuntime, renderApp, go,
     loadLibrary, triggerScan, updateScanToast, ensureScanPolling, renderFoldersView,
-    loadNetwork, getPrefs, setPref, applyPrefs, surpriseMe, getGroupedSeries
+    loadNetwork, getPrefs, setPref, applyPrefs, surpriseMe, getGroupedSeries,
+    seekTo, getVirtualTime, getTotalDuration
   };
 
   // Boot

@@ -168,8 +168,8 @@ class MediaScanner {
 
           const patch = {};
 
-          // 1) FFprobe inspection if not probed yet (or file modified)
-          if (!item.probed || item.mtimeMs !== fileInfo.mtimeMs) {
+          // 1) FFprobe inspection if not probed yet (or probeVersion < 2 or file modified)
+          if (!item.probed || item.probeVersion !== 2 || item.mtimeMs !== fileInfo.mtimeMs) {
             const probe = await probeMedia(item.filePath);
             Object.assign(patch, probe, { mtimeMs: fileInfo.mtimeMs });
 
@@ -180,6 +180,9 @@ class MediaScanner {
               else if (probe.width >= 1200 || probe.height >= 700) patch.qualityBadge = '720p';
             }
             if (probe.isHdrStream) patch.isHdr = true;
+            else if (item.probeVersion !== 2 && item.isHdr && !/\b(hdr|hdr10|dolby\.?vision)\b/i.test(item.rawName || '')) {
+              patch.isHdr = false;
+            }
           }
 
           // 2) Extract 16:9 frame backdrop from the film if not extracted yet
