@@ -46,6 +46,19 @@ An Apple TV+ inspired personal streaming cinema for the movies and TV shows stor
 | Re-enable silent auto-start | `Enable Auto-Start.bat` (or toggle in **Settings → Devices & Remote**) |
 | View server logs | `data\server.log` |
 
+## Quick Setup on macOS
+
+1. **Clone and install dependencies:**
+   ```bash
+   git clone https://github.com/imabir17/Home_Ceneplex.git
+   cd Home_Ceneplex
+   npm install
+   npm start
+   ```
+2. **Open Home Cineplex** at <http://localhost:3400>.
+3. **Connect your movie folders:** Open **Settings → Library** and pick folders via the native **Finder** dialog or browse `~/Movies` and external drives under `/Volumes`.
+4. **Optional auto-start at login:** Toggle auto-start in **Settings → Devices & Remote**, or run `node src/autostart.js enable` (creates a macOS LaunchAgent).
+
 ## Manual Development Start
 ```bash
 npm install

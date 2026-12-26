@@ -449,6 +449,8 @@ app.post('/api/items/:id/reveal', requireLocalPc, (req, res) => {
   }
   if (process.platform === 'win32') {
     execFile('explorer.exe', [`/select,${path.resolve(item.filePath)}`]);
+  } else if (process.platform === 'darwin') {
+    execFile('open', ['-R', path.resolve(item.filePath)]);
   }
   res.json({ ok: true });
 });

@@ -1,4 +1,5 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const { LibraryStore } = require('./store');
@@ -247,12 +248,70 @@ class MediaScanner {
 }
 
 /**
- * Lists mounted Windows drives (C:\, D:\, E:\, etc.) with volume labels & free/total capacity.
+ * Lists mounted drives/volumes with labels & free/total capacity (Windows & macOS).
  */
+function getDiskStatsGB(targetPath) {
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const st = fs.statfsSync(targetPath);
+      const total = st.blocks * st.bsize;
+      const free = st.bavail * st.bsize;
+      if (total > 0) {
+        return {
+          freeGB: Number((free / 1073741824).toFixed(1)),
+          totalGB: Number((total / 1073741824).toFixed(1))
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { freeGB: null, totalGB: null };
+}
+
 function listWindowsDrives() {
   return new Promise((resolve) => {
+    if (process.platform === 'darwin') {
+      const drives = [];
+      const home = os.homedir();
+      const moviesDir = path.join(home, 'Movies');
+      if (fs.existsSync(moviesDir)) {
+        const stats = getDiskStatsGB(moviesDir);
+        drives.push({ name: 'Movies', path: moviesDir, label: 'User Movies', ...stats });
+      }
+      const homeStats = getDiskStatsGB(home);
+      drives.push({ name: path.basename(home) || 'Home', path: home, label: 'Home Folder', ...homeStats });
+
+      try {
+        const volEntries = fs.readdirSync('/Volumes', { withFileTypes: true });
+        for (const entry of volEntries) {
+          if (entry.name.startsWith('.')) continue;
+          const volPath = path.join('/Volumes', entry.name);
+          try {
+            if (!fs.statSync(volPath).isDirectory()) continue;
+          } catch {
+            continue;
+          }
+          const stats = getDiskStatsGB(volPath);
+          drives.push({
+            name: entry.name,
+            path: volPath,
+            label: 'Volume',
+            ...stats
+          });
+        }
+      } catch {
+        // ignore if /Volumes is inaccessible
+      }
+
+      if (drives.length === 0) {
+        drives.push({ name: '/', path: '/', label: 'Root Filesystem', ...getDiskStatsGB('/') });
+      }
+      return resolve(drives);
+    }
+
     if (process.platform !== 'win32') {
-      return resolve([{ path: '/', label: 'Root Filesystem', freeGB: null, totalGB: null }]);
+      return resolve([{ name: '/', path: '/', label: 'Root Filesystem', ...getDiskStatsGB('/') }]);
     }
 
     const psCmd =
@@ -334,10 +393,20 @@ async function browseDirectory(dirPath) {
 }
 
 /**
- * Opens native Windows folder selection dialog via PowerShell STA thread if requested from local PC.
+ * Opens native OS folder selection dialog (Windows FolderBrowserDialog or macOS Finder) if requested from local PC.
  */
 function pickFolderNativeDialog() {
   return new Promise((resolve) => {
+    if (process.platform === 'darwin') {
+      const script = 'POSIX path of (choose folder with prompt "Select a Movies or TV Shows folder to add to Home Cineplex")';
+      return execFile('osascript', ['-e', script], { timeout: 120000 }, (err, stdout) => {
+        if (err || !stdout) return resolve(null);
+        let picked = stdout.trim();
+        if (picked.length > 1 && picked.endsWith('/')) picked = picked.slice(0, -1);
+        resolve(picked && fs.existsSync(picked) ? picked : null);
+      });
+    }
+
     if (process.platform !== 'win32') return resolve(null);
     const psScript = `
       Add-Type -AssemblyName System.Windows.Forms
